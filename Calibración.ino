@@ -8,27 +8,31 @@ const int PIN_CS = 5;
 const int PIN_SO = 6;
 const int PIN_CALEFACTOR = 2;
 
-// Driver MOSFET activo en HIGH.
+// --- Configuración del driver MOSFET con LÓGICA NEGADA ---
+// LOGICA_NEGADA = true  -> LOW enciende el calefactor (5 V, 1 A) y HIGH lo apaga.
+// LOGICA_NEGADA = false -> HIGH enciende y LOW apaga.
 const bool HABILITAR_DRIVER = true;
-const unsigned long VENTANA_MS = 2000;
-const unsigned long PULSO_MS = 400;                 // 20 % de potencia media
-const unsigned long MAX_CALENTAMIENTO_MS = 600000;  // 10 min máx. por punto en subida
+const bool LOGICA_NEGADA = true;
+const uint8_t NIVEL_ON  = LOGICA_NEGADA ? LOW  : HIGH;
+const uint8_t NIVEL_OFF = LOGICA_NEGADA ? HIGH : LOW;
+
+// Tiempo máximo continuo para llegar desde el inicio hasta 50 °C (15 min)
+const unsigned long MAX_CALENTAMIENTO_MS = 900000UL;
 
 // --- Parámetros del divisor resistivo del NTC (NTCM-1K-B3950) ---
-// Topología actual: V_DIVISOR --[NTC]--+--[R_DIVISOR]-- GND
-//                                      |
-//                                   PIN_ADC
-// Mide y escribe aquí los valores REALES de tu montaje con multímetro:
-// - A 5 V con 470 Ω, a 50 °C (R ≈ 359 Ω) el nodo alcanza ~2.83 V (muy cerca de 3.0 V).
-//   Si hay sobreimpulso a 52-55 °C, baja R_DIVISOR_OHM a 330 Ω (~2.40 V a 50 °C).
-// - Alternativa más segura: alimenta desde 3V3 con V_DIVISOR = 3.3f y R_DIVISOR_OHM = 1000.0f.
+// Topología: V_DIVISOR --[NTC]--+--[R_DIVISOR]-- GND
+//                               |
+//                            PIN_ADC
+// Reemplaza por tus valores reales medidos con multímetro.
+// Si a 50 °C el nodo se acerca a 3.0 V (p. ej. con 470 Ω a 5 V), baja R_DIVISOR_OHM a 330 Ω
+// o alimenta desde 3V3 con R_DIVISOR_OHM = 1000.0f.
 const float V_DIVISOR = 5.0f;
 const float R_DIVISOR_OHM = 470.0f;
 const bool NTC_A_GND = false;
 const float V_ADC_MAX_SEGURA = 3.0f;
 
 // --- Límites térmicos ---
-const float TEMP_APAGADO_ACTUADOR_C = 50.0f;  // En 50 °C se apaga para toda la bajada
+const float TEMP_APAGADO_ACTUADOR_C = 50.0f;  // Al llegar a 50 °C pasa a HIGH fijo
 const float TEMP_CORTE_EMERGENCIA_C = 55.0f;  // Falla si supera 55 °C
 
 // --- Secuencia: 6 puntos de subida + 5 de bajada cada 5 °C ---
@@ -48,7 +52,7 @@ const PuntoObjetivo PUNTOS[] = {
   {FASE_SUBIDA, 35.0f},
   {FASE_SUBIDA, 40.0f},
   {FASE_SUBIDA, 45.0f},
-  {FASE_SUBIDA, 50.0f},  // Pico: apaga actuador permanentemente y toma 30 muestras
+  {FASE_SUBIDA, 50.0f},  // Pico: apaga actuador (HIGH) fijo y toma 30 muestras
   {FASE_BAJADA, 45.0f},
   {FASE_BAJADA, 40.0f},
   {FASE_BAJADA, 35.0f},
@@ -59,23 +63,16 @@ constexpr int NUM_PUNTOS = sizeof(PUNTOS) / sizeof(PUNTOS[0]);
 const int MUESTRAS_POR_PUNTO = 30;
 constexpr int MAX_TOTAL_MUESTRAS = NUM_PUNTOS * MUESTRAS_POR_PUNTO;  // 330 muestras
 
-// Control de captura
-const float BANDA_SUBIDA_C = 0.75f;           // Tolerancia en subida (±0.75 °C)
-const float HISTERESIS_INF_C = 0.25f;         // Histéresis para sostener el punto en subida
-const float MARGEN_INICIO_BAJADA_C = 0.50f;   // En bajada empieza a anotar en objetivo + 0.5 °C
-const unsigned long ESTABILIZACION_MS = 3000; // 3 s en banda antes de anotar (subida)
-
-const int MUESTRAS_ADC = 32;                  // Sobremuestreo del ADC por cada dato
-const unsigned long INTERVALO_MS = 250;       // ≥220 ms para lectura fresca del MAX6675
+const int MUESTRAS_ADC = 32;              // Sobremuestreo del ADC por cada fila
+const unsigned long INTERVALO_MS = 250;   // ≥220 ms para conversión fresca del MAX6675
 
 // Temperatura de referencia para R0 (estándar: 25 °C)
 const double T0_C = 25.0;
 const double T0_K = T0_C + 273.15;
 
-// --- Estados y almacenamiento en RAM (~6.6 KB) ---
+// --- Estados y almacenamiento en RAM ---
 enum EstadoCal {
-  CALENTANDO,
-  ESTABILIZANDO,
+  ESPERANDO_SUBIDA,
   ESPERANDO_BAJADA,
   CAPTURANDO,
   COMPLETADO,
@@ -104,16 +101,13 @@ struct ResultadoAjuste {
 Muestra registros[MAX_TOTAL_MUESTRAS];
 int totalRegistros = 0;
 
-EstadoCal estado = CALENTANDO;
+EstadoCal estado = ESPERANDO_SUBIDA;
 int indicePunto = 0;
 int muestrasEnPunto = 0;
-bool enBajada = false;  // Bloquea el actuador en OFF desde 50 °C en adelante
-bool estabilizandoActivo = false;
-unsigned long inicioEstabilizacion = 0;
-unsigned long inicioPuntoMs = 0;
-
+bool enBajada = false;  // Cuando es true, bloquea la salida en NIVEL_OFF (HIGH)
 bool calentando = false;
 bool falla = false;
+unsigned long inicioCalentamiento = 0;
 unsigned long ultimaMedicion = 0;
 unsigned long ultimoMsgEstado = 0;
 
@@ -168,33 +162,36 @@ bool leerMAX6675(float &temperatura) {
 
 void apagarCalefactor() {
   calentando = false;
-  digitalWrite(PIN_CALEFACTOR, LOW);
+  digitalWrite(PIN_CALEFACTOR, NIVEL_OFF);  // HIGH con lógica negada
 }
 
-void fijarCalentador(bool encender) {
-  if (encender && HABILITAR_DRIVER && !falla && !enBajada) {
-    calentando = true;
-  } else {
-    calentando = false;
+void encenderCalefactor(unsigned long ahora) {
+  if (!HABILITAR_DRIVER || falla || enBajada) {
+    apagarCalefactor();
+    return;
   }
+  if (!calentando) {
+    inicioCalentamiento = ahora;
+    calentando = true;
+  }
+  digitalWrite(PIN_CALEFACTOR, NIVEL_ON);  // LOW con lógica negada
 }
 
 void actualizarSalida(unsigned long ahora) {
   if (enBajada || falla || !HABILITAR_DRIVER || !calentando) {
-    digitalWrite(PIN_CALEFACTOR, LOW);
+    digitalWrite(PIN_CALEFACTOR, NIVEL_OFF);
     return;
   }
 
-  if (ahora - inicioPuntoMs >= MAX_CALENTAMIENTO_MS) {
+  if (ahora - inicioCalentamiento >= MAX_CALENTAMIENTO_MS) {
     falla = true;
     estado = ERROR_FALLA;
     apagarCalefactor();
-    Serial.println("# FALLA: tiempo maximo de calentamiento excedido en este punto.");
+    Serial.println("# FALLA: tiempo maximo de calentamiento excedido sin llegar a 50 C.");
     return;
   }
 
-  bool pulsoActivo = (ahora % VENTANA_MS < PULSO_MS);
-  digitalWrite(PIN_CALEFACTOR, pulsoActivo ? HIGH : LOW);
+  digitalWrite(PIN_CALEFACTOR, NIVEL_ON);
 }
 
 void imprimirEncabezadoCSV() {
@@ -256,8 +253,8 @@ void imprimirResumenPunto(int puntoNum) {
   Serial.print(meanR, 2);
   Serial.print(",R_std_ohm=");
   Serial.print(sqrt(varR), 2);
-  if (fase == FASE_BAJADA && fabs(meanT - obj) > 1.5) {
-    Serial.print(",AVISO=enfriamiento_rapido");
+  if (fabs(meanT - obj) > 1.5) {
+    Serial.print(fase == FASE_SUBIDA ? ",AVISO=desvio_subida" : ",AVISO=desvio_bajada");
   }
   Serial.println();
 }
@@ -392,25 +389,25 @@ void imprimirTablaCompleta() {
 }
 
 void avanzarAlSiguientePunto() {
-  apagarCalefactor();
-  estabilizandoActivo = false;
   muestrasEnPunto = 0;
   indicePunto++;
-  inicioPuntoMs = millis();
 
   if (indicePunto >= NUM_PUNTOS) {
     estado = COMPLETADO;
     enBajada = true;
+    apagarCalefactor();
     imprimirResultadosFinales();
     return;
   }
 
   const PuntoObjetivo &sig = PUNTOS[indicePunto];
   if (sig.fase == FASE_BAJADA) {
-    enBajada = true;  // Garantiza actuador OFF durante toda la bajada
+    enBajada = true;
+    apagarCalefactor();
     estado = ESPERANDO_BAJADA;
   } else {
-    estado = CALENTANDO;
+    // En subida NO se apaga el calefactor: sigue en LOW continuo hasta 50 °C
+    estado = ESPERANDO_SUBIDA;
   }
 
   Serial.print("# Avanzando al punto ");
@@ -428,16 +425,15 @@ void reiniciarCalibracion() {
   apagarCalefactor();
   falla = false;
   enBajada = false;
-  estado = CALENTANDO;
+  estado = ESPERANDO_SUBIDA;
   indicePunto = 0;
   muestrasEnPunto = 0;
   totalRegistros = 0;
-  estabilizandoActivo = false;
+  inicioCalentamiento = 0;
   ultimoMsgEstado = 0;
-  inicioPuntoMs = millis();
 
-  Serial.println("# === CALIBRACION SUBIDA (25->50 C) Y BAJADA (45->25 C) ===");
-  Serial.println("# 30 muestras cada 5 C (330 datos). Actuador OFF fijo al llegar a 50 C.");
+  Serial.println("# === CALIBRACION LOGICA NEGADA (SUBIDA 25->50 C, BAJADA 45->25 C) ===");
+  Serial.println("# Actuador continuo: ON = LOW hasta 50 C, OFF = HIGH fijo en toda la bajada.");
   Serial.println("# Comandos: 'r' reiniciar | 's' saltar punto actual | 't' imprimir tabla");
   imprimirEncabezadoCSV();
   Serial.print("# Punto 1/");
@@ -448,6 +444,8 @@ void reiniciarCalibracion() {
 }
 
 void setup() {
+  // Escribir NIVEL_OFF (HIGH) ANTES de pinMode evita un pulso LOW breve al arrancar
+  digitalWrite(PIN_CALEFACTOR, NIVEL_OFF);
   pinMode(PIN_CALEFACTOR, OUTPUT);
   apagarCalefactor();
 
@@ -518,18 +516,124 @@ void loop() {
 
   FaseCal faseActual = PUNTOS[indicePunto].fase;
   float objetivo = PUNTOS[indicePunto].tempC;
-  bool esPuntoPico = (faseActual == FASE_SUBIDA && objetivo >= TEMP_APAGADO_ACTUADOR_C);
 
-  // Al llegar a 50 °C, apaga el actuador para siempre y captura el pico
+  // Al tocar 50 °C: apaga permanentemente (HIGH) y comienza a anotar las 30 muestras del pico
   if (!enBajada && referencia >= TEMP_APAGADO_ACTUADOR_C) {
     enBajada = true;
     apagarCalefactor();
-    if (faseActual == FASE_SUBIDA && !esPuntoPico) {
+
+    if (faseActual == FASE_SUBIDA && objetivo < TEMP_APAGADO_ACTUADOR_C) {
+      if (muestrasEnPunto > 0) {
+        imprimirResumenPunto(indicePunto + 1);
+      }
       for (int k = indicePunto; k < NUM_PUNTOS; k++) {
-        if (PUNTOS[k].fase == FASE_SUBIDA && PUNTOS[k].tempC >= TEMP_APAGADO_ACTUADOR_C) {
+        if (PUNTOS[k].fase == FASE_SUBIDA &&
+            PUNTOS[k].tempC >= TEMP_APAGADO_ACTUADOR_C) {
           indicePunto = k;
           break;
         }
       }
       faseActual = PUNTOS[indicePunto].fase;
-      objetivo = PUNTOS[indice
+      objetivo = PUNTOS[indicePunto].tempC;
+    }
+
+    estado = CAPTURANDO;
+    muestrasEnPunto = 0;
+    Serial.println("# 50 C alcanzados: actuador APAGADO fijo (HIGH). Anotando 30 muestras del pico...");
+  }
+
+  switch (estado) {
+    case ESPERANDO_SUBIDA:
+      // Mantiene encendido continuo (LOW) desde el primer ciclo válido hasta 50 °C
+      encenderCalefactor(ahora);
+      if (objetivo < TEMP_APAGADO_ACTUADOR_C && referencia >= objetivo) {
+        estado = CAPTURANDO;
+        muestrasEnPunto = 0;
+        Serial.print("# Punto ");
+        Serial.print(indicePunto + 1);
+        Serial.print(" [SUBIDA] (");
+        Serial.print(objetivo, 1);
+        Serial.println(" C): anotando 30 muestras mientras sigue calentando...");
+      }
+      break;
+
+    case ESPERANDO_BAJADA:
+      apagarCalefactor();
+      if (referencia <= objetivo) {
+        estado = CAPTURANDO;
+        muestrasEnPunto = 0;
+        Serial.print("# Punto ");
+        Serial.print(indicePunto + 1);
+        Serial.print(" [BAJADA] (");
+        Serial.print(objetivo, 1);
+        Serial.println(" C): anotando 30 muestras mientras enfria...");
+      }
+      break;
+
+    case CAPTURANDO:
+      if (enBajada) {
+        apagarCalefactor();
+      } else {
+        encenderCalefactor(ahora);
+      }
+
+      if (rValida && totalRegistros < MAX_TOTAL_MUESTRAS) {
+        Muestra &m = registros[totalRegistros];
+        m.fase = faseActual;
+        m.puntoNum = indicePunto + 1;
+        m.muestraNum = muestrasEnPunto + 1;
+        m.objetivoC = objetivo;
+        m.tempRefC = referencia;
+        m.vAdc = voltaje;
+        m.rNtc = rNTC;
+
+        Serial.print(nombreFase(m.fase));
+        Serial.print(',');
+        Serial.print(m.puntoNum);
+        Serial.print(',');
+        Serial.print(m.muestraNum);
+        Serial.print(',');
+        Serial.print(m.objetivoC, 2);
+        Serial.print(',');
+        Serial.print(m.tempRefC, 2);
+        Serial.print(',');
+        Serial.print(m.vAdc, 4);
+        Serial.print(',');
+        Serial.println(m.rNtc, 2);
+
+        totalRegistros++;
+        muestrasEnPunto++;
+
+        if (muestrasEnPunto >= MUESTRAS_POR_PUNTO) {
+          imprimirResumenPunto(indicePunto + 1);
+          avanzarAlSiguientePunto();
+        }
+      }
+      break;
+
+    default:
+      apagarCalefactor();
+      break;
+  }
+
+  actualizarSalida(millis());
+
+  if (estado != CAPTURANDO && estado != COMPLETADO &&
+      ahora - ultimoMsgEstado >= 1000) {
+    ultimoMsgEstado = ahora;
+    Serial.print("# Estado=");
+    Serial.print(estado == ESPERANDO_SUBIDA ? "ESPERANDO_SUBIDA" : "ESPERANDO_BAJADA");
+    Serial.print(", fase=");
+    Serial.print(nombreFase(faseActual));
+    Serial.print(", obj=");
+    Serial.print(objetivo, 1);
+    Serial.print(" C, T_MAX6675=");
+    Serial.print(referencia, 2);
+    Serial.print(" C, V_ADC=");
+    Serial.print(voltaje, 3);
+    Serial.print(" V, R_NTC=");
+    Serial.print(rValida ? rNTC : NAN, 1);
+    Serial.print(" ohm, calefactor=");
+    Serial.println((calentando && !enBajada) ? "ON(LOW)" : "OFF(HIGH)");
+  }
+}
